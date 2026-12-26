@@ -130,9 +130,9 @@ jobs:
           )
           KMAKE=(make ARCH=arm64 O=out "${LLVM_VARS[@]}")
           "${KMAKE[@]}" defconfig
-          "${KMAKE[@]}" \
-            vendor/xiaomi/sm8150-common.config \
-            vendor/xiaomi/vayu.config
+          scripts/kconfig/merge_config.sh -m -O out out/.config \
+            arch/arm64/configs/vendor/xiaomi/sm8150-common.config \
+            arch/arm64/configs/vendor/xiaomi/vayu.config
           if [ "${{ inputs.build_type || 'release' }}" = "debug" ]; then
             scripts/config --file out/.config --enable DEBUG_KERNEL --enable DEBUG_INFO
           fi
@@ -145,7 +145,7 @@ jobs:
           grep -E '^(CONFIG_(MACH_XIAOMI|MACH_XIAOMI_SM8150|MACH_XIAOMI_VAYU|BUILD_ARM64_DT_OVERLAY|LTO|LTO_CLANG|THINLTO|CC_OPTIMIZE_FOR_PERFORMANCE|CC_OPTIMIZE_FOR_SIZE))=' out/.config || true
           grep -q '^CONFIG_MACH_XIAOMI_VAYU=y$' out/.config
           grep -q '^CONFIG_MACH_XIAOMI_SM8150=y$' out/.config
-          echo "Kernel release: $(""${KMAKE[@]}"" kernelrelease)"
+          echo "Kernel release: $(${KMAKE[@]} kernelrelease)"
 
       - name: Compile Image and Vayu device trees
         shell: bash
