@@ -101,7 +101,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for path in Makefile arch/arm64/Makefile arch/arm64/configs/defconfig \
+          for path in Makefile arch/arm64/Makefile \
+            arch/arm64/configs/vendor/sm8150-qgki_defconfig \
             arch/arm64/configs/vendor/xiaomi/sm8150-common.config \
             arch/arm64/configs/vendor/xiaomi/vayu.config \
             arch/arm64/boot/dts/xiaomi/Makefile \
@@ -129,10 +130,10 @@ jobs:
             LLVM=1 LLVM_IAS=1
           )
           KMAKE=(make ARCH=arm64 O=out "${LLVM_VARS[@]}")
-          "${KMAKE[@]}" defconfig
-          scripts/kconfig/merge_config.sh -m -O out out/.config \
+          "${KMAKE[@]}" vendor/sm8150-qgki_defconfig
+          ARCH=arm64 scripts/kconfig/merge_config.sh -m -O out out/.config \
             arch/arm64/configs/vendor/xiaomi/sm8150-common.config \
-            arch/arm64/configs/vendor/xiaomi/vayu.config
+            arch/arm64/configs/vendor/xiaomi/vayu.config | tee config-merge.log
           if [ "${{ inputs.build_type || 'release' }}" = "debug" ]; then
             scripts/config --file out/.config --enable DEBUG_KERNEL --enable DEBUG_INFO
           fi
@@ -159,9 +160,10 @@ jobs:
             READELF=llvm-readelf HOSTCC=clang HOSTCXX=clang++ \
             CLANG_TRIPLE=aarch64-linux-gnu- \
             CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
             LLVM=1 LLVM_IAS=1 \
-            Image.gz dtbs 2>&1 | tee build.log
+            Image dtbs 2>&1 | tee build.log
           BUILD_STATUS=${PIPESTATUS[0]}
           set -e
           ccache -s || true
@@ -170,36 +172,54 @@ jobs:
             grep -n -m 40 -E 'error:|undefined (symbol|reference)|ld.lld: error|Error [0-9]+$' build.log || true
             exit "$BUILD_STATUS"
           fi
-          test -s out/arch/arm64/boot/Image.gz
-          test -s out/arch/arm64/boot/dts/xiaomi/sm8150-xiaomi.dtb
-          test -s out/arch/arm64/boot/dts/xiaomi/vayu-sm8150-overlay.dtbo
+          test -s out/arch/arm64/boot/Image
+          find out/arch/arm64/boot/dts -name 'sm8150-xiaomi.dtb' -size +0 -print -quit | grep -q .
+          find out/arch/arm64/boot/dts -name 'vayu-sm8150-overlay.dtbo' -size +0 -print -quit | grep -q .
           echo "===== Build outputs ====="
-          file out/arch/arm64/boot/Image.gz
-          ls -lh out/arch/arm64/boot/Image.gz \
-            out/arch/arm64/boot/dts/xiaomi/sm8150-xiaomi.dtb \
-            out/arch/arm64/boot/dts/xiaomi/vayu-sm8150-overlay.dtbo
+          file out/arch/arm64/boot/Image
+          find out/arch/arm64/boot/dts -type f \( -name '*.dtb' -o -name '*.dtbo' \) -size +0 -print | sort
 
       - name: Collect diagnostics and build artifacts
         if: always()
         shell: bash
         run: |
-          set -euo pipefail
+          set +e
           mkdir -p artifacts
-          [ ! -f build.log ] || cp build.log artifacts/
-          [ ! -f kernel.config ] || cp kernel.config artifacts/
-          [ ! -f out/.config ] || cp out/.config artifacts/final.config
-          [ ! -s out/arch/arm64/boot/Image.gz ] || cp out/arch/arm64/boot/Image.gz artifacts/
-          [ ! -s out/arch/arm64/boot/dts/xiaomi/sm8150-xiaomi.dtb ] || \
-            cp out/arch/arm64/boot/dts/xiaomi/sm8150-xiaomi.dtb artifacts/vayu-sm8150.dtb
-          [ ! -s out/arch/arm64/boot/dts/xiaomi/vayu-sm8150-overlay.dtbo ] || \
-            cp out/arch/arm64/boot/dts/xiaomi/vayu-sm8150-overlay.dtbo artifacts/vayu-sm8150-overlay.dtbo
-          [ ! -s out/arch/arm64/boot/dtbo.img ] || cp out/arch/arm64/boot/dtbo.img artifacts/
-          [ ! -s out/arch/arm64/boot/dtb.img ] || cp out/arch/arm64/boot/dtb.img artifacts/
-          [ ! -f out/include/config/kernel.release ] || cp out/include/config/kernel.release artifacts/kernel-release.txt
+          B=out/arch/arm64/boot
+
+          if [ -s "$B/Image" ]; then
+            gzip -9c "$B/Image" > artifacts/Image.gz
+            strings "$B/Image" | grep -m1 '^Linux version [0-9]' > artifacts/kernel-version.txt
+            find "$B/dts" -type f -name '*.dtb*' -size +0 \
+              | grep -vE '\\.(cmd|d)$' | sort > artifacts/dtb-list.txt
+
+            DTB_FILES=""
+            for name in sm8150-xiaomi sm8150-v2-xiaomi; do
+              file="$(find "$B/dts" -type f -name "$name.dtb" -size +0 | head -1)"
+              [ -z "$file" ] || DTB_FILES="$DTB_FILES $file"
+            done
+            if [ -n "$DTB_FILES" ]; then
+              cat $DTB_FILES | gzip -9 > artifacts/dtb.gz
+            fi
+
+            OVERLAY="$(find "$B/dts" -type f -name 'vayu-sm8150-overlay.dtbo' -size +0 | head -1)"
+            [ -z "$OVERLAY" ] || cp "$OVERLAY" artifacts/
+            find out -type f -name '*.ko' | sed 's#^out/##' | sort > artifacts/modules.txt
+          fi
+
+          [ ! -f out/.config ] || cp out/.config artifacts/config
+          [ ! -f kernel.config ] || cp kernel.config artifacts/config-initial
+          [ ! -f config-merge.log ] || cp config-merge.log artifacts/
+          [ ! -f build.log ] || {
+            grep -nE 'error:|Error [0-9]|undefined (symbol|reference)|ld.lld: error' build.log | head -80 > artifacts/errors.txt
+            tail -200 build.log > artifacts/build-tail.log
+            cp build.log artifacts/
+          }
           git rev-parse HEAD > artifacts/source-commit.txt
-          clang --version > artifacts/clang-version.txt 2>&1 || true
-          ccache -s > artifacts/ccache-stats.txt 2>&1 || true
-          find artifacts -maxdepth 1 -type f -exec ls -lh {} \;
+          clang --version > artifacts/clang-version.txt 2>&1
+          ccache -s > artifacts/ccache-stats.txt 2>&1
+          find artifacts -type f -size 0 -delete
+          find artifacts -maxdepth 1 -type f -exec ls -lh {} \\;
 
       - name: Upload SM8150 Vayu artifacts
         if: always()
