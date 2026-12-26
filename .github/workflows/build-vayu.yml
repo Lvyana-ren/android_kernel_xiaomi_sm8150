@@ -1,0 +1,211 @@
+name: SM8150 Vayu Kernel Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "Build type"
+        required: true
+        type: choice
+        options:
+          - release
+          - debug
+        default: release
+  push:
+    branches:
+      - MI_SM8150_5.4
+    paths:
+      - ".github/workflows/build-vayu.yml"
+      - "arch/arm64/configs/**"
+      - "arch/arm64/boot/dts/xiaomi/**"
+      - "drivers/**"
+      - "fs/**"
+      - "kernel/**"
+      - "include/**"
+      - "Makefile"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sm8150-vayu-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    env:
+      ARCH: arm64
+      SUBARCH: arm64
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 5G
+      CCACHE_COMPILERCHECK: "%compiler%"
+      KBUILD_BUILD_USER: Lvyana
+      KBUILD_BUILD_HOST: SM8150-Vayu
+
+    steps:
+      - name: Checkout selected revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 1
+
+      - name: Verify source revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          echo "Selected ref: ${GITHUB_REF}"
+          echo "Expected SHA: ${GITHUB_SHA}"
+          echo "Checked out:  ${ACTUAL_SHA}"
+          test "${ACTUAL_SHA}" = "${GITHUB_SHA}"
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache flex git curl \
+            libelf-dev libssl-dev make python3 rsync \
+            device-tree-compiler gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi \
+            libncurses-dev lz4 zip wget xz-utils file pahole
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ${{ runner.os }}-sm8150-vayu-ccache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ runner.os }}-sm8150-vayu-ccache-
+
+      - name: Prepare Clang toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -x "$HOME/clang/bin/clang" ] || [ ! -x "$HOME/clang/bin/ld.lld" ]; then
+            rm -rf "$HOME/clang"
+            git clone --depth=1 --single-branch --branch 15.0 \
+              https://gitlab.com/crdroidandroid/android_prebuilts_clang_host_linux-x86_clang-r547379.git \
+              "$HOME/clang"
+            rm -rf "$HOME/clang/.git"
+          fi
+          echo "$HOME/clang/bin" >> "$GITHUB_PATH"
+          "$HOME/clang/bin/clang" --version
+          "$HOME/clang/bin/ld.lld" --version
+
+      - name: Validate source and vayu configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          for path in Makefile arch/arm64/Makefile arch/arm64/configs/defconfig \
+            arch/arm64/configs/vendor/xiaomi/sm8150-common.config \
+            arch/arm64/configs/vendor/xiaomi/vayu.config \
+            arch/arm64/boot/dts/xiaomi/Makefile \
+            arch/arm64/boot/dts/xiaomi/vayu-sm8150-overlay.dts; do
+            test -f "$path" || { echo "::error::Missing required source: $path"; exit 1; }
+          done
+          grep -q 'CONFIG_MACH_XIAOMI_VAYU=y' arch/arm64/configs/vendor/xiaomi/vayu.config
+          grep -q 'CONFIG_MACH_XIAOMI_SM8150=y' arch/arm64/configs/vendor/xiaomi/sm8150-common.config
+          grep -q 'vayu-sm8150-overlay.dtbo' arch/arm64/boot/dts/xiaomi/Makefile
+          echo "Kernel version: $(make kernelversion)"
+          git log -1 --oneline
+
+      - name: Configure vayu using defconfig and Xiaomi fragments
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/clang/bin:$PATH"
+          LLVM_VARS=(
+            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm STRIP=llvm-strip
+            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump READELF=llvm-readelf
+            HOSTCC=clang HOSTCXX=clang++ HOSTAR=llvm-ar HOSTLD=ld.lld
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            LLVM=1 LLVM_IAS=1
+          )
+          KMAKE=(make ARCH=arm64 O=out "${LLVM_VARS[@]}")
+          "${KMAKE[@]}" defconfig
+          "${KMAKE[@]}" \
+            vendor/xiaomi/sm8150-common.config \
+            vendor/xiaomi/vayu.config
+          if [ "${{ inputs.build_type || 'release' }}" = "debug" ]; then
+            scripts/config --file out/.config --enable DEBUG_KERNEL --enable DEBUG_INFO
+          fi
+          scripts/config --file out/.config \
+            --set-str LOCALVERSION "-SM8150-Vayu" \
+            --disable LOCALVERSION_AUTO
+          "${KMAKE[@]}" olddefconfig
+          cp out/.config kernel.config
+          echo "===== Vayu platform config ====="
+          grep -E '^(CONFIG_(MACH_XIAOMI|MACH_XIAOMI_SM8150|MACH_XIAOMI_VAYU|BUILD_ARM64_DT_OVERLAY|LTO|LTO_CLANG|THINLTO|CC_OPTIMIZE_FOR_PERFORMANCE|CC_OPTIMIZE_FOR_SIZE))=' out/.config || true
+          grep -q '^CONFIG_MACH_XIAOMI_VAYU=y$' out/.config
+          grep -q '^CONFIG_MACH_XIAOMI_SM8150=y$' out/.config
+          echo "Kernel release: $(""${KMAKE[@]}"" kernelrelease)"
+
+      - name: Compile Image and Vayu device trees
+        shell: bash
+        run: |
+          set -uo pipefail
+          export PATH="$HOME/clang/bin:$PATH"
+          set +e
+          make -j"$(nproc)" O=out ARCH=arm64 SUBARCH=arm64 \
+            CC="ccache clang" LD=ld.lld AR=llvm-ar NM=llvm-nm \
+            STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
+            READELF=llvm-readelf HOSTCC=clang HOSTCXX=clang++ \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            LLVM=1 LLVM_IAS=1 \
+            Image.gz dtbs 2>&1 | tee build.log
+          BUILD_STATUS=${PIPESTATUS[0]}
+          set -e
+          ccache -s || true
+          if [ "$BUILD_STATUS" -ne 0 ]; then
+            echo "===== First build errors ====="
+            grep -n -m 40 -E 'error:|undefined (symbol|reference)|ld.lld: error|Error [0-9]+$' build.log || true
+            exit "$BUILD_STATUS"
+          fi
+          test -s out/arch/arm64/boot/Image.gz
+          test -s out/arch/arm64/boot/dts/xiaomi/sm8150-xiaomi.dtb
+          test -s out/arch/arm64/boot/dts/xiaomi/vayu-sm8150-overlay.dtbo
+          echo "===== Build outputs ====="
+          file out/arch/arm64/boot/Image.gz
+          ls -lh out/arch/arm64/boot/Image.gz \
+            out/arch/arm64/boot/dts/xiaomi/sm8150-xiaomi.dtb \
+            out/arch/arm64/boot/dts/xiaomi/vayu-sm8150-overlay.dtbo
+
+      - name: Collect diagnostics and build artifacts
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          [ ! -f build.log ] || cp build.log artifacts/
+          [ ! -f kernel.config ] || cp kernel.config artifacts/
+          [ ! -f out/.config ] || cp out/.config artifacts/final.config
+          [ ! -s out/arch/arm64/boot/Image.gz ] || cp out/arch/arm64/boot/Image.gz artifacts/
+          [ ! -s out/arch/arm64/boot/dts/xiaomi/sm8150-xiaomi.dtb ] || \
+            cp out/arch/arm64/boot/dts/xiaomi/sm8150-xiaomi.dtb artifacts/vayu-sm8150.dtb
+          [ ! -s out/arch/arm64/boot/dts/xiaomi/vayu-sm8150-overlay.dtbo ] || \
+            cp out/arch/arm64/boot/dts/xiaomi/vayu-sm8150-overlay.dtbo artifacts/vayu-sm8150-overlay.dtbo
+          [ ! -s out/arch/arm64/boot/dtbo.img ] || cp out/arch/arm64/boot/dtbo.img artifacts/
+          [ ! -s out/arch/arm64/boot/dtb.img ] || cp out/arch/arm64/boot/dtb.img artifacts/
+          [ ! -f out/include/config/kernel.release ] || cp out/include/config/kernel.release artifacts/kernel-release.txt
+          git rev-parse HEAD > artifacts/source-commit.txt
+          clang --version > artifacts/clang-version.txt 2>&1 || true
+          ccache -s > artifacts/ccache-stats.txt 2>&1 || true
+          find artifacts -maxdepth 1 -type f -exec ls -lh {} \;
+
+      - name: Upload SM8150 Vayu artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SM8150-Vayu-${{ github.run_number }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 7
