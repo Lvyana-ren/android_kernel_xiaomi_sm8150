@@ -17,8 +17,9 @@ on:
     paths:
       - ".github/workflows/build-vayu.yml"
       - "arch/arm64/configs/**"
-      - "arch/arm64/boot/dts/xiaomi/**"
+      - "arch/arm64/boot/dts/**"
       - "drivers/**"
+      - "techpack/**"
       - "fs/**"
       - "kernel/**"
       - "include/**"
@@ -34,8 +35,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-22.04
-    timeout-minutes: 180
-
+    timeout-minutes: 240
     env:
       ARCH: arm64
       SUBARCH: arm64
@@ -56,11 +56,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ACTUAL_SHA="$(git rev-parse HEAD)"
-          echo "Selected ref: ${GITHUB_REF}"
-          echo "Expected SHA: ${GITHUB_SHA}"
-          echo "Checked out:  ${ACTUAL_SHA}"
-          test "${ACTUAL_SHA}" = "${GITHUB_SHA}"
+          actual="$(git rev-parse HEAD)"
+          echo "Selected ref: $GITHUB_REF"
+          echo "Expected SHA: $GITHUB_SHA"
+          echo "Checked out:  $actual"
+          test "$actual" = "$GITHUB_SHA"
 
       - name: Install build dependencies
         shell: bash
@@ -82,7 +82,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-sm8150-vayu-ccache-
 
-      - name: Prepare Clang toolchain
+      - name: Prepare Clang r547379
         shell: bash
         run: |
           set -euo pipefail
@@ -97,25 +97,29 @@ jobs:
           "$HOME/clang/bin/clang" --version
           "$HOME/clang/bin/ld.lld" --version
 
-      - name: Validate source and vayu configuration
+      - name: Validate source and vayu targets
         shell: bash
         run: |
           set -euo pipefail
-          for path in Makefile arch/arm64/Makefile \
+          for path in Makefile \
             arch/arm64/configs/vendor/sm8150-qgki_defconfig \
             arch/arm64/configs/vendor/xiaomi/sm8150-common.config \
             arch/arm64/configs/vendor/xiaomi/vayu.config \
             arch/arm64/boot/dts/xiaomi/Makefile \
-            arch/arm64/boot/dts/xiaomi/vayu-sm8150-overlay.dts; do
-            test -f "$path" || { echo "::error::Missing required source: $path"; exit 1; }
+            arch/arm64/boot/dts/xiaomi/vayu-sm8150-overlay.dts \
+            techpack/audio/config/sm8150auto.conf \
+            techpack/camera-msmnile/config/msmnilecamera.conf \
+            scripts/mkdtboimg.py; do
+            test -f "$path" || { echo "::error::Missing source: $path"; exit 1; }
           done
           grep -q 'CONFIG_MACH_XIAOMI_VAYU=y' arch/arm64/configs/vendor/xiaomi/vayu.config
           grep -q 'CONFIG_MACH_XIAOMI_SM8150=y' arch/arm64/configs/vendor/xiaomi/sm8150-common.config
+          grep -q 'CONFIG_CNSS2=y' arch/arm64/configs/vendor/xiaomi/sm8150-common.config
           grep -q 'vayu-sm8150-overlay.dtbo' arch/arm64/boot/dts/xiaomi/Makefile
           echo "Kernel version: $(make kernelversion)"
           git log -1 --oneline
 
-      - name: Configure vayu using defconfig and Xiaomi fragments
+      - name: Configure vayu and merge platform fragments
         shell: bash
         run: |
           set -euo pipefail
@@ -138,17 +142,22 @@ jobs:
             scripts/config --file out/.config --enable DEBUG_KERNEL --enable DEBUG_INFO
           fi
           scripts/config --file out/.config \
+            --enable CNSS2 --enable CNSS2_QMI --enable CNSS_ASYNC \
+            --enable CNSS_UTILS --enable CNSS_GENL \
             --set-str LOCALVERSION "-SM8150-Vayu" \
             --disable LOCALVERSION_AUTO
           "${KMAKE[@]}" olddefconfig
           cp out/.config kernel.config
-          echo "===== Vayu platform config ====="
-          grep -E '^(CONFIG_(MACH_XIAOMI|MACH_XIAOMI_SM8150|MACH_XIAOMI_VAYU|BUILD_ARM64_DT_OVERLAY|LTO|LTO_CLANG|THINLTO|CC_OPTIMIZE_FOR_PERFORMANCE|CC_OPTIMIZE_FOR_SIZE))=' out/.config || true
+          echo "===== Connectivity and platform config ====="
+          grep -E '^(CONFIG_(MACH_XIAOMI|MACH_XIAOMI_SM8150|MACH_XIAOMI_VAYU|CNSS2|CNSS2_QMI|CNSS_ASYNC|CNSS_UTILS|CNSS_GENL|QCA_CLD_WLAN|CLD_LL_CORE|QRTR|IPA3|RMNET_CTL|BUILD_ARM64_DT_OVERLAY))=' out/.config || true
           grep -q '^CONFIG_MACH_XIAOMI_VAYU=y$' out/.config
           grep -q '^CONFIG_MACH_XIAOMI_SM8150=y$' out/.config
-          echo "Kernel release: $(${KMAKE[@]} kernelrelease)"
+          grep -q '^CONFIG_CNSS2=y$' out/.config
+          grep -q '^CONFIG_CNSS2_QMI=y$' out/.config
+          grep -q '^CONFIG_QCA_CLD_WLAN=y$' out/.config
+          echo "Kernel release: $("${KMAKE[@]}" kernelrelease)"
 
-      - name: Compile Image and Vayu device trees
+      - name: Compile kernel, modules and all device trees
         shell: bash
         run: |
           set -uo pipefail
@@ -163,69 +172,105 @@ jobs:
             CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
             LLVM=1 LLVM_IAS=1 \
-            Image dtbs 2>&1 | tee build.log
-          BUILD_STATUS=${PIPESTATUS[0]}
+            Image dtbs modules 2>&1 | tee build.log
+          status=${PIPESTATUS[0]}
           set -e
           ccache -s || true
-          if [ "$BUILD_STATUS" -ne 0 ]; then
-            echo "===== First build errors ====="
-            grep -n -m 40 -E 'error:|undefined (symbol|reference)|ld.lld: error|Error [0-9]+$' build.log || true
-            exit "$BUILD_STATUS"
+          if [ "$status" -ne 0 ]; then
+            echo "===== Compiler/linker errors ====="
+            grep -n -m 60 -E 'error:|undefined (symbol|reference)|ld.lld: error|Error [0-9]+$' build.log || true
+            exit "$status"
           fi
           test -s out/arch/arm64/boot/Image
-          find out/arch/arm64/boot/dts -name 'sm8150-xiaomi.dtb' -size +0 -print -quit | grep -q .
-          find out/arch/arm64/boot/dts -name 'vayu-sm8150-overlay.dtbo' -size +0 -print -quit | grep -q .
-          echo "===== Build outputs ====="
-          file out/arch/arm64/boot/Image
-          find out/arch/arm64/boot/dts -type f \( -name '*.dtb' -o -name '*.dtbo' \) -size +0 -print | sort
+          test -s out/arch/arm64/boot/dts/xiaomi/vayu-sm8150-overlay.dtbo
+          find out/arch/arm64/boot/dts -type f -name '*.dtb' -size +0c -print | grep -q .
+          find out/arch/arm64/boot/dts -type f -name '*.dtbo' -size +0c -print | grep -q .
+          echo "===== All generated DTB/DTBO ====="
+          find out/arch/arm64/boot/dts -type f \( -name '*.dtb' -o -name '*.dtbo' \) -size +0c -print | sort
+          echo "===== Generated modules ====="
+          find out -type f -name '*.ko' -size +0c -print | sort
 
-      - name: Collect diagnostics and build artifacts
+      - name: Install kernel modules into staging tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/clang/bin:$PATH"
+          make -j"$(nproc)" O=out ARCH=arm64 \
+            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+            STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
+            READELF=llvm-readelf HOSTCC=clang HOSTCXX=clang++ \
+            CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- LLVM=1 LLVM_IAS=1 \
+            INSTALL_MOD_PATH="$PWD/out/modules-staging" modules_install
+          depmod -b out/modules-staging "$(cat out/include/config/kernel.release)" || true
+
+      - name: Collect complete kernel, DTB, DTBO and module artifacts
         if: always()
         shell: bash
         run: |
-          set +e
+          set -euo pipefail
           mkdir -p artifacts
           B=out/arch/arm64/boot
+          DT_DIR="$B/dts"
 
           if [ -s "$B/Image" ]; then
+            cp "$B/Image" artifacts/Image
             gzip -9c "$B/Image" > artifacts/Image.gz
-            strings "$B/Image" | grep -m1 '^Linux version [0-9]' > artifacts/kernel-version.txt
-            find "$B/dts" -type f -name '*.dtb*' -size +0 \
-              | grep -vE '\\.(cmd|d)$' | sort > artifacts/dtb-list.txt
-
-            DTB_FILES=""
-            for name in sm8150-xiaomi sm8150-v2-xiaomi; do
-              file="$(find "$B/dts" -type f -name "$name.dtb" -size +0 | head -1)"
-              [ -z "$file" ] || DTB_FILES="$DTB_FILES $file"
-            done
-            if [ -n "$DTB_FILES" ]; then
-              cat $DTB_FILES | gzip -9 > artifacts/dtb.gz
-            fi
-
-            OVERLAY="$(find "$B/dts" -type f -name 'vayu-sm8150-overlay.dtbo' -size +0 | head -1)"
-            [ -z "$OVERLAY" ] || cp "$OVERLAY" artifacts/
-            find out -type f -name '*.ko' | sed 's#^out/##' | sort > artifacts/modules.txt
+            strings "$B/Image" | grep -m1 '^Linux version [0-9]' > artifacts/kernel-version.txt || true
           fi
 
-          [ ! -f out/.config ] || cp out/.config artifacts/config
-          [ ! -f kernel.config ] || cp kernel.config artifacts/config-initial
-          [ ! -f config-merge.log ] || cp config-merge.log artifacts/
+          # Preserve every generated DTB/DTBO with its original relative path,
+          # following the collection layout used by the Frieren Xen workflow.
+          if [ -d "$DT_DIR" ]; then
+            find "$DT_DIR" -type f \( -name '*.dtb' -o -name '*.dtbo' \) -size +0c \
+              -exec cp --parents '{}' artifacts/ \;
+          fi
+
+          mapfile -t DTB_FILES < <(find "$DT_DIR" -type f -name '*.dtb' -size +0c | sort)
+          mapfile -t DTBO_FILES < <(find "$DT_DIR" -type f -name '*.dtbo' -size +0c | sort)
+
+          if [ "${#DTB_FILES[@]}" -gt 0 ]; then
+            cat "${DTB_FILES[@]}" > artifacts/dtb.img
+            gzip -9c artifacts/dtb.img > artifacts/dtb.img.gz
+            printf '%s\n' "${DTB_FILES[@]}" > artifacts/dtb-list.txt
+          fi
+
+          if [ "${#DTBO_FILES[@]}" -gt 0 ]; then
+            python3 scripts/mkdtboimg.py create artifacts/dtbo.img --page_size=4096 "${DTBO_FILES[@]}"
+            printf '%s\n' "${DTBO_FILES[@]}" > artifacts/dtbo-list.txt
+            python3 scripts/mkdtboimg.py dump artifacts/dtbo.img > artifacts/dtbo-table.txt
+          fi
+
+          if [ -d out/modules-staging ]; then
+            mkdir -p artifacts/modules
+            cp -a out/modules-staging/. artifacts/modules/
+          fi
+          find out -type f -name '*.ko' -size +0c -print | sort > artifacts/modules-built.txt
+
+          [ ! -f out/.config ] || cp out/.config artifacts/kernel.config
+          [ ! -f kernel.config ] || cp kernel.config artifacts/kernel.config.initial
+          [ ! -f config-merge.log ] || cp config-merge.log artifacts/config-merge.log
           [ ! -f build.log ] || {
-            grep -nE 'error:|Error [0-9]|undefined (symbol|reference)|ld.lld: error' build.log | head -80 > artifacts/errors.txt
-            tail -200 build.log > artifacts/build-tail.log
+            grep -nE 'error:|Error [0-9]|undefined (symbol|reference)|ld.lld: error' build.log | head -100 > artifacts/errors.txt || true
+            tail -250 build.log > artifacts/build-tail.log
             cp build.log artifacts/
           }
+          [ ! -f out/include/config/kernel.release ] || cp out/include/config/kernel.release artifacts/kernel-release.txt
           git rev-parse HEAD > artifacts/source-commit.txt
-          clang --version > artifacts/clang-version.txt 2>&1
-          ccache -s > artifacts/ccache-stats.txt 2>&1
-          find artifacts -type f -size 0 -delete
-          find artifacts -maxdepth 1 -type f -exec ls -lh {} \;
+          clang --version > artifacts/clang-version.txt 2>&1 || true
+          ccache -s > artifacts/ccache-stats.txt 2>&1 || true
 
-      - name: Upload SM8150 Vayu artifacts
+          echo "===== Artifact summary ====="
+          find artifacts -type f -size +0c -exec ls -lh '{}' \; | sort
+          test -s artifacts/Image || { echo "::error::Image artifact missing"; exit 1; }
+          test -s artifacts/dtb.img || { echo "::error::Combined DTB image missing"; exit 1; }
+          test -s artifacts/dtbo.img || { echo "::error::Packed DTBO image missing"; exit 1; }
+
+      - name: Upload SM8150 Vayu complete artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: SM8150-Vayu-${{ github.run_number }}
           path: artifacts/
           if-no-files-found: warn
-          retention-days: 7
+          retention-days: 14
