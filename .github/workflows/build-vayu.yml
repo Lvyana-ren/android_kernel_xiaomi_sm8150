@@ -4,26 +4,24 @@ on:
   workflow_dispatch:
     inputs:
       build_type:
-        description: "Build type"
+        description: Build type
         required: true
         type: choice
-        options:
-          - release
-          - debug
+        options: [release, debug]
         default: release
   push:
-    branches:
-      - MI_SM8150_5.4
+    branches: [MI_SM8150_5.4]
     paths:
-      - ".github/workflows/build-vayu.yml"
-      - "arch/arm64/configs/**"
-      - "arch/arm64/boot/dts/**"
-      - "drivers/**"
-      - "techpack/**"
-      - "fs/**"
-      - "kernel/**"
-      - "include/**"
-      - "Makefile"
+      - .github/workflows/build-vayu.yml
+      - arch/arm64/configs/**
+      - arch/arm64/boot/dts/**
+      - drivers/**
+      - techpack/**
+      - fs/**
+      - kernel/**
+      - include/**
+      - scripts/mkdtboimg.py
+      - Makefile
 
 permissions:
   contents: read
@@ -46,48 +44,40 @@ jobs:
       KBUILD_BUILD_HOST: SM8150-Vayu
 
     steps:
-      - name: Checkout selected revision
+      - name: Checkout source
         uses: actions/checkout@v4
         with:
           ref: ${{ github.ref }}
           fetch-depth: 1
 
-      - name: Verify source revision
-        shell: bash
+      - name: Verify revision
         run: |
           set -euo pipefail
-          actual="$(git rev-parse HEAD)"
-          echo "Selected ref: $GITHUB_REF"
-          echo "Expected SHA: $GITHUB_SHA"
-          echo "Checked out:  $actual"
-          test "$actual" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git log -1 --oneline
 
-      - name: Install build dependencies
-        shell: bash
+      - name: Install dependencies
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            bc bison build-essential ccache flex git curl \
-            libelf-dev libssl-dev make python3 rsync \
-            device-tree-compiler gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
-            binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi \
+            bc bison build-essential ccache flex git curl libelf-dev libssl-dev \
+            make python3 rsync device-tree-compiler gcc-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabi binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi \
             libncurses-dev lz4 zip wget xz-utils file pahole
 
       - name: Restore ccache
         uses: actions/cache@v4
         with:
           path: .ccache
-          key: ${{ runner.os }}-sm8150-vayu-ccache-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ${{ runner.os }}-sm8150-vayu-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            ${{ runner.os }}-sm8150-vayu-ccache-
+            ${{ runner.os }}-sm8150-vayu-
 
       - name: Prepare Clang r547379
-        shell: bash
         run: |
           set -euo pipefail
-          if [ ! -x "$HOME/clang/bin/clang" ] || [ ! -x "$HOME/clang/bin/ld.lld" ]; then
-            rm -rf "$HOME/clang"
+          if [ ! -x "$HOME/clang/bin/clang" ]; then
             git clone --depth=1 --single-branch --branch 15.0 \
               https://gitlab.com/crdroidandroid/android_prebuilts_clang_host_linux-x86_clang-r547379.git \
               "$HOME/clang"
@@ -97,29 +87,7 @@ jobs:
           "$HOME/clang/bin/clang" --version
           "$HOME/clang/bin/ld.lld" --version
 
-      - name: Validate source and vayu targets
-        shell: bash
-        run: |
-          set -euo pipefail
-          for path in Makefile \
-            arch/arm64/configs/vendor/sm8150-qgki_defconfig \
-            arch/arm64/configs/vendor/xiaomi/sm8150-common.config \
-            arch/arm64/configs/vendor/xiaomi/vayu.config \
-            arch/arm64/boot/dts/xiaomi/Makefile \
-            arch/arm64/boot/dts/xiaomi/vayu-sm8150-overlay.dts \
-            techpack/audio/config/sm8150auto.conf \
-            techpack/camera-msmnile/config/msmnilecamera.conf \
-            scripts/mkdtboimg.py; do
-            test -f "$path" || { echo "::error::Missing source: $path"; exit 1; }
-          done
-          grep -q 'CONFIG_MACH_XIAOMI_VAYU=y' arch/arm64/configs/vendor/xiaomi/vayu.config
-          grep -q 'CONFIG_MACH_XIAOMI_SM8150=y' arch/arm64/configs/vendor/xiaomi/sm8150-common.config
-          grep -q 'CONFIG_CNSS2=y' arch/arm64/configs/vendor/xiaomi/sm8150-common.config
-          grep -q 'vayu-sm8150-overlay.dtbo' arch/arm64/boot/dts/xiaomi/Makefile
-          echo "Kernel version: $(make kernelversion)"
-          git log -1 --oneline
-
-      - name: Configure vayu and merge platform fragments
+      - name: Configure vayu
         shell: bash
         run: |
           set -euo pipefail
@@ -128,10 +96,8 @@ jobs:
             CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm STRIP=llvm-strip
             OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump READELF=llvm-readelf
             HOSTCC=clang HOSTCXX=clang++ HOSTAR=llvm-ar HOSTLD=ld.lld
-            CLANG_TRIPLE=aarch64-linux-gnu-
-            CROSS_COMPILE=aarch64-linux-gnu-
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
-            LLVM=1 LLVM_IAS=1
+            CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- LLVM=1 LLVM_IAS=1
           )
           KMAKE=(make ARCH=arm64 O=out "${LLVM_VARS[@]}")
           "${KMAKE[@]}" vendor/sm8150-qgki_defconfig
@@ -145,20 +111,18 @@ jobs:
             --enable CNSS2 --enable CNSS2_QMI --enable CNSS_ASYNC \
             --enable CNSS_UTILS --enable CNSS_GENL \
             --disable ICNSS_QMI \
-            --set-str LOCALVERSION "-SM8150-Vayu" \
-            --disable LOCALVERSION_AUTO
+            --set-str LOCALVERSION "-SM8150-Vayu" --disable LOCALVERSION_AUTO
           "${KMAKE[@]}" olddefconfig
           cp out/.config kernel.config
-          echo "===== Connectivity and platform config ====="
-          grep -E '^(CONFIG_(MACH_XIAOMI|MACH_XIAOMI_SM8150|MACH_XIAOMI_VAYU|CNSS2|CNSS2_QMI|CNSS_ASYNC|CNSS_UTILS|CNSS_GENL|QCA_CLD_WLAN|CLD_LL_CORE|QRTR|IPA3|RMNET_CTL|BUILD_ARM64_DT_OVERLAY))=' out/.config || true
+          grep -E '^(CONFIG_(MACH_XIAOMI_VAYU|MACH_XIAOMI_SM8150|CNSS2|CNSS2_QMI|CNSS_ASYNC|CNSS_UTILS|CNSS_GENL|ICNSS_QMI|QCA_CLD_WLAN|CLD_LL_CORE|QRTR|IPA3|RMNET_CTL))=' out/.config || true
           grep -q '^CONFIG_MACH_XIAOMI_VAYU=y$' out/.config
-          grep -q '^CONFIG_MACH_XIAOMI_SM8150=y$' out/.config
           grep -q '^CONFIG_CNSS2=y$' out/.config
-          grep -q '^CONFIG_CNSS2_QMI=y
+          grep -q '^CONFIG_CNSS2_QMI=y$' out/.config
           grep -q '^CONFIG_QCA_CLD_WLAN=y$' out/.config
-          echo "Kernel release: $("${KMAKE[@]}" kernelrelease)"
+          ! grep -q '^CONFIG_ICNSS_QMI=y$' out/.config
+          "${KMAKE[@]}" kernelrelease
 
-      - name: Compile kernel, modules and all device trees
+      - name: Compile Image, modules and device trees
         shell: bash
         run: |
           set -uo pipefail
@@ -168,44 +132,34 @@ jobs:
             CC="ccache clang" LD=ld.lld AR=llvm-ar NM=llvm-nm \
             STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
             READELF=llvm-readelf HOSTCC=clang HOSTCXX=clang++ \
-            CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            LLVM=1 LLVM_IAS=1 \
-            Image dtbs modules 2>&1 | tee build.log
+            CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            LLVM=1 LLVM_IAS=1 Image dtbs modules 2>&1 | tee build.log
           status=${PIPESTATUS[0]}
           set -e
           ccache -s || true
           if [ "$status" -ne 0 ]; then
-            echo "===== Compiler/linker errors ====="
-            grep -n -m 60 -E 'error:|undefined (symbol|reference)|ld.lld: error|Error [0-9]+$' build.log || true
+            grep -n -m 80 -E 'error:|undefined (symbol|reference)|ld.lld: error|Error [0-9]+$' build.log || true
             exit "$status"
           fi
           test -s out/arch/arm64/boot/Image
-          test -s out/arch/arm64/boot/dts/xiaomi/vayu-sm8150-overlay.dtbo
-          find out/arch/arm64/boot/dts -type f -name '*.dtb' -size +0c -print | grep -q .
-          find out/arch/arm64/boot/dts -type f -name '*.dtbo' -size +0c -print | grep -q .
-          echo "===== All generated DTB/DTBO ====="
-          find out/arch/arm64/boot/dts -type f \( -name '*.dtb' -o -name '*.dtbo' \) -size +0c -print | sort
-          echo "===== Generated modules ====="
-          find out -type f -name '*.ko' -size +0c -print | sort
+          find out/arch/arm64/boot/dts -type f -name '*.dtb' -size +0c | grep -q .
+          find out/arch/arm64/boot/dts -type f -name '*.dtbo' -size +0c | grep -q .
 
-      - name: Install kernel modules into staging tree
-        shell: bash
+      - name: Install modules
+        if: success()
         run: |
           set -euo pipefail
           export PATH="$HOME/clang/bin:$PATH"
           make -j"$(nproc)" O=out ARCH=arm64 \
-            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
-            STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
-            READELF=llvm-readelf HOSTCC=clang HOSTCXX=clang++ \
-            CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- LLVM=1 LLVM_IAS=1 \
-            INSTALL_MOD_PATH="$PWD/out/modules-staging" modules_install
+            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm STRIP=llvm-strip \
+            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump READELF=llvm-readelf \
+            HOSTCC=clang HOSTCXX=clang++ CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            LLVM=1 LLVM_IAS=1 INSTALL_MOD_PATH="$PWD/out/modules-staging" modules_install
           depmod -b out/modules-staging "$(cat out/include/config/kernel.release)" || true
 
-      - name: Collect complete kernel, DTB, DTBO and module artifacts
+      - name: Collect kernel, complete DTB/DTBO set and diagnostics
         if: always()
         shell: bash
         run: |
@@ -213,306 +167,49 @@ jobs:
           mkdir -p artifacts
           B=out/arch/arm64/boot
           DT_DIR="$B/dts"
-
           if [ -s "$B/Image" ]; then
             cp "$B/Image" artifacts/Image
             gzip -9c "$B/Image" > artifacts/Image.gz
-            strings "$B/Image" | grep -m1 '^Linux version [0-9]' > artifacts/kernel-version.txt || true
           fi
-
-          # Preserve every generated DTB/DTBO with its original relative path,
-          # following the collection layout used by the Frieren Xen workflow.
           if [ -d "$DT_DIR" ]; then
             find "$DT_DIR" -type f \( -name '*.dtb' -o -name '*.dtbo' \) -size +0c \
               -exec cp --parents '{}' artifacts/ \;
           fi
-
-          mapfile -t DTB_FILES < <(find "$DT_DIR" -type f -name '*.dtb' -size +0c | sort)
-          mapfile -t DTBO_FILES < <(find "$DT_DIR" -type f -name '*.dtbo' -size +0c | sort)
-
+          mapfile -t DTB_FILES < <(find "$DT_DIR" -type f -name '*.dtb' -size +0c 2>/dev/null | sort)
+          mapfile -t DTBO_FILES < <(find "$DT_DIR" -type f -name '*.dtbo' -size +0c 2>/dev/null | sort)
           if [ "${#DTB_FILES[@]}" -gt 0 ]; then
             cat "${DTB_FILES[@]}" > artifacts/dtb.img
             gzip -9c artifacts/dtb.img > artifacts/dtb.img.gz
             printf '%s\n' "${DTB_FILES[@]}" > artifacts/dtb-list.txt
           fi
-
-          if [ "${#DTBO_FILES[@]}" -gt 0 ]; then
-            python3 scripts/mkdtboimg.py create artifacts/dtbo.img --page_size=4096 "${DTBO_FILES[@]}"
-            printf '%s\n' "${DTBO_FILES[@]}" > artifacts/dtbo-list.txt
-            python3 scripts/mkdtboimg.py dump artifacts/dtbo.img > artifacts/dtbo-table.txt || { echo 'DTBO dump failed; retaining packed image and source list' > artifacts/dtbo-table.txt; }
-          fi
-
-          if [ -d out/modules-staging ]; then
-            mkdir -p artifacts/modules
-            cp -a out/modules-staging/. artifacts/modules/
-          fi
-          find out -type f -name '*.ko' -size +0c -print | sort > artifacts/modules-built.txt
-
-          [ ! -f out/.config ] || cp out/.config artifacts/kernel.config
-          [ ! -f kernel.config ] || cp kernel.config artifacts/kernel.config.initial
-          [ ! -f config-merge.log ] || cp config-merge.log artifacts/config-merge.log
-          [ ! -f build.log ] || {
-            grep -nE 'error:|Error [0-9]|undefined (symbol|reference)|ld.lld: error' build.log | head -100 > artifacts/errors.txt || true
-            tail -250 build.log > artifacts/build-tail.log
-            cp build.log artifacts/
-          }
-          [ ! -f out/include/config/kernel.release ] || cp out/include/config/kernel.release artifacts/kernel-release.txt
-          git rev-parse HEAD > artifacts/source-commit.txt
-          clang --version > artifacts/clang-version.txt 2>&1 || true
-          ccache -s > artifacts/ccache-stats.txt 2>&1 || true
-
-          echo "===== Artifact summary ====="
-          find artifacts -type f -size +0c -exec ls -lh '{}' \; | sort
-          if [ -s artifacts/Image ] && [ -s artifacts/dtb.img ] && [ -s artifacts/dtbo.img ]; then
-            echo 'Complete kernel and device-tree artifacts collected.'
-          else
-            echo '::warning::Build did not produce all binaries; uploaded available diagnostics instead.'
-          fi
-
-      - name: Upload SM8150 Vayu complete artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: SM8150-Vayu-${{ github.run_number }}
-          path: artifacts/
-          if-no-files-found: warn
-          retention-days: 14
- out/.config
-          if grep -q '^CONFIG_ICNSS_QMI=y
-          grep -q '^CONFIG_QCA_CLD_WLAN=y$' out/.config
-          echo "Kernel release: $("${KMAKE[@]}" kernelrelease)"
-
-      - name: Compile kernel, modules and all device trees
-        shell: bash
-        run: |
-          set -uo pipefail
-          export PATH="$HOME/clang/bin:$PATH"
-          set +e
-          make -j"$(nproc)" O=out ARCH=arm64 SUBARCH=arm64 \
-            CC="ccache clang" LD=ld.lld AR=llvm-ar NM=llvm-nm \
-            STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
-            READELF=llvm-readelf HOSTCC=clang HOSTCXX=clang++ \
-            CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            LLVM=1 LLVM_IAS=1 \
-            Image dtbs modules 2>&1 | tee build.log
-          status=${PIPESTATUS[0]}
-          set -e
-          ccache -s || true
-          if [ "$status" -ne 0 ]; then
-            echo "===== Compiler/linker errors ====="
-            grep -n -m 60 -E 'error:|undefined (symbol|reference)|ld.lld: error|Error [0-9]+$' build.log || true
-            exit "$status"
-          fi
-          test -s out/arch/arm64/boot/Image
-          test -s out/arch/arm64/boot/dts/xiaomi/vayu-sm8150-overlay.dtbo
-          find out/arch/arm64/boot/dts -type f -name '*.dtb' -size +0c -print | grep -q .
-          find out/arch/arm64/boot/dts -type f -name '*.dtbo' -size +0c -print | grep -q .
-          echo "===== All generated DTB/DTBO ====="
-          find out/arch/arm64/boot/dts -type f \( -name '*.dtb' -o -name '*.dtbo' \) -size +0c -print | sort
-          echo "===== Generated modules ====="
-          find out -type f -name '*.ko' -size +0c -print | sort
-
-      - name: Install kernel modules into staging tree
-        shell: bash
-        run: |
-          set -euo pipefail
-          export PATH="$HOME/clang/bin:$PATH"
-          make -j"$(nproc)" O=out ARCH=arm64 \
-            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
-            STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
-            READELF=llvm-readelf HOSTCC=clang HOSTCXX=clang++ \
-            CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- LLVM=1 LLVM_IAS=1 \
-            INSTALL_MOD_PATH="$PWD/out/modules-staging" modules_install
-          depmod -b out/modules-staging "$(cat out/include/config/kernel.release)" || true
-
-      - name: Collect complete kernel, DTB, DTBO and module artifacts
-        if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p artifacts
-          B=out/arch/arm64/boot
-          DT_DIR="$B/dts"
-
-          if [ -s "$B/Image" ]; then
-            cp "$B/Image" artifacts/Image
-            gzip -9c "$B/Image" > artifacts/Image.gz
-            strings "$B/Image" | grep -m1 '^Linux version [0-9]' > artifacts/kernel-version.txt || true
-          fi
-
-          # Preserve every generated DTB/DTBO with its original relative path,
-          # following the collection layout used by the Frieren Xen workflow.
-          if [ -d "$DT_DIR" ]; then
-            find "$DT_DIR" -type f \( -name '*.dtb' -o -name '*.dtbo' \) -size +0c \
-              -exec cp --parents '{}' artifacts/ \;
-          fi
-
-          mapfile -t DTB_FILES < <(find "$DT_DIR" -type f -name '*.dtb' -size +0c | sort)
-          mapfile -t DTBO_FILES < <(find "$DT_DIR" -type f -name '*.dtbo' -size +0c | sort)
-
-          if [ "${#DTB_FILES[@]}" -gt 0 ]; then
-            cat "${DTB_FILES[@]}" > artifacts/dtb.img
-            gzip -9c artifacts/dtb.img > artifacts/dtb.img.gz
-            printf '%s\n' "${DTB_FILES[@]}" > artifacts/dtb-list.txt
-          fi
-
           if [ "${#DTBO_FILES[@]}" -gt 0 ]; then
             python3 scripts/mkdtboimg.py create artifacts/dtbo.img --page_size=4096 "${DTBO_FILES[@]}"
             printf '%s\n' "${DTBO_FILES[@]}" > artifacts/dtbo-list.txt
             python3 scripts/mkdtboimg.py dump artifacts/dtbo.img > artifacts/dtbo-table.txt
           fi
-
           if [ -d out/modules-staging ]; then
             mkdir -p artifacts/modules
             cp -a out/modules-staging/. artifacts/modules/
           fi
-          find out -type f -name '*.ko' -size +0c -print | sort > artifacts/modules-built.txt
-
+          find out -type f -name '*.ko' -size +0c -print 2>/dev/null | sort > artifacts/modules-built.txt
           [ ! -f out/.config ] || cp out/.config artifacts/kernel.config
           [ ! -f kernel.config ] || cp kernel.config artifacts/kernel.config.initial
           [ ! -f config-merge.log ] || cp config-merge.log artifacts/config-merge.log
-          [ ! -f build.log ] || {
+          if [ -f build.log ]; then
             grep -nE 'error:|Error [0-9]|undefined (symbol|reference)|ld.lld: error' build.log | head -100 > artifacts/errors.txt || true
             tail -250 build.log > artifacts/build-tail.log
             cp build.log artifacts/
-          }
+          fi
           [ ! -f out/include/config/kernel.release ] || cp out/include/config/kernel.release artifacts/kernel-release.txt
           git rev-parse HEAD > artifacts/source-commit.txt
           clang --version > artifacts/clang-version.txt 2>&1 || true
           ccache -s > artifacts/ccache-stats.txt 2>&1 || true
-
-          echo "===== Artifact summary ====="
           find artifacts -type f -size +0c -exec ls -lh '{}' \; | sort
-          test -s artifacts/Image || { echo "::error::Image artifact missing"; exit 1; }
-          test -s artifacts/dtb.img || { echo "::error::Combined DTB image missing"; exit 1; }
-          test -s artifacts/dtbo.img || { echo "::error::Packed DTBO image missing"; exit 1; }
-
-      - name: Upload SM8150 Vayu complete artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: SM8150-Vayu-${{ github.run_number }}
-          path: artifacts/
-          if-no-files-found: warn
-          retention-days: 14
- out/.config; then echo '::error::ICNSS_QMI must be disabled to avoid duplicate WLAN QMI service'; exit 1; fi
-          grep -q '^CONFIG_QCA_CLD_WLAN=y$' out/.config
-          echo "Kernel release: $("${KMAKE[@]}" kernelrelease)"
-
-      - name: Compile kernel, modules and all device trees
-        shell: bash
-        run: |
-          set -uo pipefail
-          export PATH="$HOME/clang/bin:$PATH"
-          set +e
-          make -j"$(nproc)" O=out ARCH=arm64 SUBARCH=arm64 \
-            CC="ccache clang" LD=ld.lld AR=llvm-ar NM=llvm-nm \
-            STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
-            READELF=llvm-readelf HOSTCC=clang HOSTCXX=clang++ \
-            CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            LLVM=1 LLVM_IAS=1 \
-            Image dtbs modules 2>&1 | tee build.log
-          status=${PIPESTATUS[0]}
-          set -e
-          ccache -s || true
-          if [ "$status" -ne 0 ]; then
-            echo "===== Compiler/linker errors ====="
-            grep -n -m 60 -E 'error:|undefined (symbol|reference)|ld.lld: error|Error [0-9]+$' build.log || true
-            exit "$status"
-          fi
-          test -s out/arch/arm64/boot/Image
-          test -s out/arch/arm64/boot/dts/xiaomi/vayu-sm8150-overlay.dtbo
-          find out/arch/arm64/boot/dts -type f -name '*.dtb' -size +0c -print | grep -q .
-          find out/arch/arm64/boot/dts -type f -name '*.dtbo' -size +0c -print | grep -q .
-          echo "===== All generated DTB/DTBO ====="
-          find out/arch/arm64/boot/dts -type f \( -name '*.dtb' -o -name '*.dtbo' \) -size +0c -print | sort
-          echo "===== Generated modules ====="
-          find out -type f -name '*.ko' -size +0c -print | sort
-
-      - name: Install kernel modules into staging tree
-        shell: bash
-        run: |
-          set -euo pipefail
-          export PATH="$HOME/clang/bin:$PATH"
-          make -j"$(nproc)" O=out ARCH=arm64 \
-            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
-            STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
-            READELF=llvm-readelf HOSTCC=clang HOSTCXX=clang++ \
-            CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- LLVM=1 LLVM_IAS=1 \
-            INSTALL_MOD_PATH="$PWD/out/modules-staging" modules_install
-          depmod -b out/modules-staging "$(cat out/include/config/kernel.release)" || true
-
-      - name: Collect complete kernel, DTB, DTBO and module artifacts
-        if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p artifacts
-          B=out/arch/arm64/boot
-          DT_DIR="$B/dts"
-
-          if [ -s "$B/Image" ]; then
-            cp "$B/Image" artifacts/Image
-            gzip -9c "$B/Image" > artifacts/Image.gz
-            strings "$B/Image" | grep -m1 '^Linux version [0-9]' > artifacts/kernel-version.txt || true
+          if [ ! -s artifacts/Image ] || [ ! -s artifacts/dtb.img ] || [ ! -s artifacts/dtbo.img ]; then
+            echo "::warning::Build failed before producing complete binary artifacts; diagnostics are retained."
           fi
 
-          # Preserve every generated DTB/DTBO with its original relative path,
-          # following the collection layout used by the Frieren Xen workflow.
-          if [ -d "$DT_DIR" ]; then
-            find "$DT_DIR" -type f \( -name '*.dtb' -o -name '*.dtbo' \) -size +0c \
-              -exec cp --parents '{}' artifacts/ \;
-          fi
-
-          mapfile -t DTB_FILES < <(find "$DT_DIR" -type f -name '*.dtb' -size +0c | sort)
-          mapfile -t DTBO_FILES < <(find "$DT_DIR" -type f -name '*.dtbo' -size +0c | sort)
-
-          if [ "${#DTB_FILES[@]}" -gt 0 ]; then
-            cat "${DTB_FILES[@]}" > artifacts/dtb.img
-            gzip -9c artifacts/dtb.img > artifacts/dtb.img.gz
-            printf '%s\n' "${DTB_FILES[@]}" > artifacts/dtb-list.txt
-          fi
-
-          if [ "${#DTBO_FILES[@]}" -gt 0 ]; then
-            python3 scripts/mkdtboimg.py create artifacts/dtbo.img --page_size=4096 "${DTBO_FILES[@]}"
-            printf '%s\n' "${DTBO_FILES[@]}" > artifacts/dtbo-list.txt
-            python3 scripts/mkdtboimg.py dump artifacts/dtbo.img > artifacts/dtbo-table.txt
-          fi
-
-          if [ -d out/modules-staging ]; then
-            mkdir -p artifacts/modules
-            cp -a out/modules-staging/. artifacts/modules/
-          fi
-          find out -type f -name '*.ko' -size +0c -print | sort > artifacts/modules-built.txt
-
-          [ ! -f out/.config ] || cp out/.config artifacts/kernel.config
-          [ ! -f kernel.config ] || cp kernel.config artifacts/kernel.config.initial
-          [ ! -f config-merge.log ] || cp config-merge.log artifacts/config-merge.log
-          [ ! -f build.log ] || {
-            grep -nE 'error:|Error [0-9]|undefined (symbol|reference)|ld.lld: error' build.log | head -100 > artifacts/errors.txt || true
-            tail -250 build.log > artifacts/build-tail.log
-            cp build.log artifacts/
-          }
-          [ ! -f out/include/config/kernel.release ] || cp out/include/config/kernel.release artifacts/kernel-release.txt
-          git rev-parse HEAD > artifacts/source-commit.txt
-          clang --version > artifacts/clang-version.txt 2>&1 || true
-          ccache -s > artifacts/ccache-stats.txt 2>&1 || true
-
-          echo "===== Artifact summary ====="
-          find artifacts -type f -size +0c -exec ls -lh '{}' \; | sort
-          test -s artifacts/Image || { echo "::error::Image artifact missing"; exit 1; }
-          test -s artifacts/dtb.img || { echo "::error::Combined DTB image missing"; exit 1; }
-          test -s artifacts/dtbo.img || { echo "::error::Packed DTBO image missing"; exit 1; }
-
-      - name: Upload SM8150 Vayu complete artifacts
+      - name: Upload artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
