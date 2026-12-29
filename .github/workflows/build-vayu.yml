@@ -187,22 +187,17 @@ jobs:
             printf '%s\n' "${DTBO_FILES[@]}" > artifacts/dtbo-list.txt
             python3 scripts/mkdtboimg.py dump artifacts/dtbo.img > artifacts/dtbo-table.txt
           fi
-          # modules_install creates build/source symlinks pointing back to the
-          # complete kernel output tree. Never copy those symlinks into artifacts.
-          # Collect only real module and depmod metadata files.
+          # Copy only regular module files and depmod metadata; avoid build/source symlinks.
           if [ -d out/modules-staging ]; then
             mkdir -p artifacts/modules
-            find out/modules-staging -type f \\
-              \\( -name '*.ko' -o -name 'modules.order' -o -name 'modules.builtin' \\
-                 -o -name 'modules.builtin.modinfo' -o -name 'modules.dep' \\
-                 -o -name 'modules.alias' -o -name 'modules.symbols' \\
-                 -o -name 'modules.softdep' -o -name 'modules.devname' \\) \\
-              -size +0c -print0 | while IFS= read -r -d '' file; do
-                cp --parents "$file" artifacts/modules/
-              done
+            find out/modules-staging -type f -print0 | while IFS= read -r -d '' file; do
+              case "$file" in
+                *.ko|*/modules.order|*/modules.builtin|*/modules.builtin.modinfo|*/modules.dep|*/modules.alias|*/modules.symbols|*/modules.softdep|*/modules.devname)
+                  cp --parents "$file" artifacts/modules/ ;;
+              esac
+            done
           fi
           find out/modules-staging -type f -name '*.ko' -size +0c -print 2>/dev/null | sort > artifacts/modules-built.txt || true
-          echo "===== Module artifact size ====="
           du -sh artifacts/modules 2>/dev/null || true
           [ ! -f out/.config ] || cp out/.config artifacts/kernel.config
           [ ! -f kernel.config ] || cp kernel.config artifacts/kernel.config.initial
